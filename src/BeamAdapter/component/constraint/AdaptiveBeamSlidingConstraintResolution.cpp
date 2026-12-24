@@ -33,11 +33,14 @@ AdaptiveBeamSlidingConstraintResolution::AdaptiveBeamSlidingConstraintResolution
 void AdaptiveBeamSlidingConstraintResolution::resolution(int line, SReal** w, SReal* d, SReal* force, SReal* dfree)
 {
     SOFA_UNUSED(dfree);
-    SReal f[2] = {force[line], force[line+1]};
+    const SReal f[2] = {force[line], force[line+1]};
 
-    force[line] -= d[line] / w[line][line];
+    // there is no compliance in a direction where neither the beam nor the point can move
+    if (w[line][line] != 0.0_sreal)
+        force[line] -= d[line] / w[line][line];
     d[line+1] += w[line+1][line] * (force[line]-f[0]);
-    force[line+1] -= d[line+1] / w[line+1][line+1];
+    if (w[line+1][line+1] != 0.0_sreal)
+        force[line+1] -= d[line+1] / w[line+1][line+1];
     d[line+2] += w[line+2][line] * (force[line]-f[0]) + w[line+2][line+1] * (force[line+1]-f[1]);
 }
 

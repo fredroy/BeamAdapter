@@ -50,8 +50,10 @@ using sofa::component::statecontainer::MechanicalObject ;
 #include <BeamAdapter/component/BeamInterpolation.h>
 #include <BeamAdapter/component/WireBeamInterpolation.h>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <vector>
 
 using namespace beamadapter;
 
@@ -104,9 +106,13 @@ public:
     {
         sofa::simpleapi::importPlugin("BeamAdapter");
         sofa::simpleapi::importPlugin(Sofa.Component.AnimationLoop);
+        sofa::simpleapi::importPlugin(Sofa.Component.Constraint.Lagrangian.Correction);
+        sofa::simpleapi::importPlugin(Sofa.Component.Constraint.Lagrangian.Solver);
         sofa::simpleapi::importPlugin(Sofa.Component.Constraint.Projective);
         sofa::simpleapi::importPlugin(Sofa.Component.IntegrationScheme.Backward);
         sofa::simpleapi::importPlugin(Sofa.Component.LinearSolver.Direct);
+        sofa::simpleapi::importPlugin(Sofa.Component.LinearSolver.Iterative);
+        sofa::simpleapi::importPlugin(Sofa.Component.Mass);
         sofa::simpleapi::importPlugin(Sofa.Component.SolidMechanics.Spring);
         sofa::simpleapi::importPlugin(Sofa.Component.StateContainer);
         sofa::simpleapi::importPlugin(Sofa.Component.Topology.Container.Constant);
@@ -153,6 +159,59 @@ public:
                "<MechanicalObject name='frames' template='Rigid3d' position='" + positions.str() + "'/>"
                "<BeamInterpolation name='interpolation' radius='0.01' defaultYoungModulus='1e8'/>";
     }
+
+    /// Points of 0.1 kg that slide along beams, without friction. The nodes of the beams are "frames"
+    static std::string slidingScene(const std::string& beams, const std::vector<sofa::type::Vec3>& points, const std::string& constraintAttributes)
+    {
+        std::ostringstream positions;
+        positions.precision(17);
+        for (const auto& point : points)
+            positions << point << " 0 0 0 1  ";
+        return
+            "<Node name='Root' gravity='0 -9.81 0' dt='0.005'>                                                                "
+            "   <FreeMotionAnimationLoop/>                                                                                    "
+            "   <BlockGaussSeidelConstraintSolver tolerance='1e-10' maxIterations='1000'/>                                    "
+            "   <Node name='Beams'>                                                                                           "
+            "       <EulerImplicitIntegrationScheme rayleighStiffness='0' rayleighMass='0'/>                                  "
+            "       <BTDLinearSolver/>                                                                                        "
+            + beams +
+            "       <AdaptiveBeamForceFieldAndMass interpolation='@interpolation' massDensity='100'/>                         "
+            "       <LinearSolverConstraintCorrection/>                                                                       "
+            "   </Node>                                                                                                       "
+            "   <Node name='Points'>                                                                                          "
+            "       <EulerImplicitIntegrationScheme rayleighStiffness='0' rayleighMass='0'/>                                  "
+            "       <CGLinearSolver iterations='10' tolerance='1e-15' threshold='1e-15'/>                                     "
+            "       <MechanicalObject name='points' template='Rigid3d' position='" + positions.str() + "'/>                   "
+            "       <UniformMass vertexMass='0.1 1 [1 0 0,0 1 0,0 0 1]'/>                                                     "
+            "       <UncoupledConstraintCorrection/>                                                                          "
+            "   </Node>                                                                                                       "
+            "   <AdaptiveBeamSlidingConstraint name='constraint' template='Rigid3d'                                           "
+            "       object1='@Beams/frames' object2='@Points/points' " + constraintAttributes + "/>                           "
+            "</Node>                                                                                                          ";
+    }
+
+    const MechanicalObject<Rigid3Types>* getState(const std::string& node) const
+    {
+        return m_root->getChild(node)->get<MechanicalObject<Rigid3Types> >();
+    }
+
+    /// Height of a point after a free fall, integrated as in the scene
+    static SReal freeFall(int nbSteps)
+    {
+        return -9.81 * 0.005 * 0.005 * nbSteps * (nbSteps + 1) / 2;
+    }
+
+    /// Points along the arc are pendulums: they stay on it, and go from one side to the other, through many beams and up to the last one
+    void testPendulums();
+
+    /// The beam bends under a point, unless the constraint is one-way
+    void testOneWay();
+
+    /// A point beyond an extremity and a disabled one fall
+    void testUnconstrainedPoints();
+
+    /// Without an interpolation, there is an error message but no constraint
+    void testMissingInterpolation();
 
     /// The projection is found from any starting point, for points on both sides of the beams
     void testSearchOnArc();
@@ -245,6 +304,102 @@ void SlidingOnBeam_test::testSearchOnDeployingWire()
     }
 }
 
+
+void SlidingOnBeam_test::testPendulums()
+{
+    const std::vector<SReal> startAngles { -65, -20, 40 };
+    std::vector<sofa::type::Vec3> starts;
+    for (const SReal angle : startAngles)
+        starts.push_back(pointOnArc(angle));
+    loadScene(slidingScene(arcBeams() + "<FixedProjectiveConstraint fixAll='true'/>", starts, "interpolation='@Beams/interpolation'"));
+
+    std::vector<SReal> otherSide(starts.size(), 0); // largest angle reached on the other side
+    for (int step = 1; step <= 220; ++step)         // half a period of the first one
+    {
+        sofa::simulation::node::animate(m_root.get());
+
+        const auto positions = getState("Points")->readPositions();
+        for (std::size_t i = 0; i < starts.size(); ++i)
+        {
+            const auto& point = positions[i].getCenter();
+            const SReal angle = std::atan2(point[0], -point[1]) * 180 / M_PI;
+            ASSERT_NEAR(point.norm(), 1, 1e-3) << "point " << i << " at " << angle << " degrees, step " << step;
+            ASSERT_LT(std::abs(angle), std::abs(startAngles[i]) + 0.1) << "point " << i << ", step " << step;
+            if (angle * startAngles[i] < 0)
+                otherSide[i] = std::max(otherSide[i], std::abs(angle));
+        }
+    }
+
+    for (std::size_t i = 0; i < starts.size(); ++i)
+        EXPECT_GT(otherSide[i], 0.95 * std::abs(startAngles[i])) << "point " << i;
+    EXPECT_GT(otherSide[0], 60); // in the last beam
+}
+
+
+void SlidingOnBeam_test::testOneWay()
+{
+    const std::string beams =
+        "<MeshTopology name='edges' edges='0 1  1 2  2 3  3 4'/>                                                              "
+        "<MechanicalObject name='frames' template='Rigid3d'                                                                   "
+        "   position='0 0 0 0 0 0 1  1 0 0 0 0 0 1  2 0 0 0 0 0 1  3 0 0 0 0 0 1  4 0 0 0 0 0 1'/>                            "
+        "<BeamInterpolation name='interpolation' radius='0.01' defaultYoungModulus='1e10'/>                                   "
+        "<FixedProjectiveConstraint indices='0 4'/>                                                                           ";
+
+    SReal middle[2];
+    for (const bool oneWay : {false, true})
+    {
+        loadScene(slidingScene(beams, {{2, 0, 0}}, "interpolation='@Beams/interpolation' oneWay='" + std::to_string(oneWay) + "'"), 100);
+
+        middle[oneWay] = getState("Beams")->readPositions()[2].getCenter()[1];
+        const auto& point = getState("Points")->readPositions()[0].getCenter();
+        EXPECT_NEAR(point[1], middle[oneWay], 1e-3) << "the point is not on the beam, one-way: " << oneWay;
+    }
+    EXPECT_LT(middle[1], 0); // sags under its own weight
+    EXPECT_LT(middle[0], 2 * middle[1]);
+}
+
+
+void SlidingOnBeam_test::testUnconstrainedPoints()
+{
+    loadScene(slidingScene(arcBeams() + "<FixedProjectiveConstraint fixAll='true'/>", {pointOnArc(0), pointOnArc(80), pointOnArc(0)},
+                           "interpolation='@Beams/interpolation' disabledDOFs='2'"), 20);
+
+    const auto positions = getState("Points")->readPositions();
+    EXPECT_LT((positions[0].getCenter() - pointOnArc(0)).norm(), 1e-6);
+    EXPECT_LT((positions[1].getCenter() - pointOnArc(80) - sofa::type::Vec3(0, freeFall(20), 0)).norm(), 1e-6);
+    EXPECT_LT((positions[2].getCenter() - pointOnArc(0) - sofa::type::Vec3(0, freeFall(20), 0)).norm(), 1e-6);
+}
+
+
+void SlidingOnBeam_test::testMissingInterpolation()
+{
+    EXPECT_MSG_EMIT(Error);
+    loadScene(slidingScene(arcBeams() + "<FixedProjectiveConstraint fixAll='true'/>", {pointOnArc(0)}, ""), 20);
+
+    const auto positions = getState("Points")->readPositions();
+    EXPECT_LT((positions[0].getCenter() - pointOnArc(0) - sofa::type::Vec3(0, freeFall(20), 0)).norm(), 1e-6);
+}
+
+
+TEST_F(SlidingOnBeam_test, pendulums)
+{
+    testPendulums();
+}
+
+TEST_F(SlidingOnBeam_test, oneWay)
+{
+    testOneWay();
+}
+
+TEST_F(SlidingOnBeam_test, unconstrainedPoints)
+{
+    testUnconstrainedPoints();
+}
+
+TEST_F(SlidingOnBeam_test, missingInterpolation)
+{
+    testMissingInterpolation();
+}
 
 TEST_F(SlidingOnBeam_test, searchOnArc)
 {

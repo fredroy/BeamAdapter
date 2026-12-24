@@ -28,6 +28,8 @@
 #include <BeamAdapter/component/constraint/AdaptiveBeamSlidingConstraintResolution.h>
 #include <BeamAdapter/component/constraint/ProjectionSearch.h>
 
+#include <algorithm>
+
 
 namespace beamadapter
 {
@@ -39,7 +41,10 @@ using sofa::helper::ReadAccessor;
 template<class DataTypes>
 AdaptiveBeamSlidingConstraint<DataTypes>::AdaptiveBeamSlidingConstraint(TypedMechanicalState* object1, TypedMechanicalState* object2)
     : Inherit(object1, object2)
-    , m_interpolation(initLink("interpolation", "link to the WireBeamInterpolation component in the scene"))
+    , m_interpolation(initLink("interpolation", "link to the interpolation of the beam (object1)"))
+    , d_projectionTolerance(initData(&d_projectionTolerance, 1e-5_sreal, "projectionTolerance", "Precision of the projection of the points on the beam: a length along the beam, in the unit of the scene"))
+    , d_oneWay(initData(&d_oneWay, false, "oneWay", "If true, only the points (object2) are constrained: the beam (object1) does not feel them"))
+    , d_disabledDOFs(initData(&d_disabledDOFs, "disabledDOFs", "Indices of the points that are not constrained"))
 {
 }
 
@@ -64,15 +69,31 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::init()
         msg_error() << "This component needs to be linked to two MechanicalObject.";
 
     if(!m_interpolation.get())
-        msg_error() << "This component needs to be linked to a WireBeamInterpolation component.";
+        msg_error() << "This component needs to be linked to the interpolation of a beam.";
 
-    internalInit();
+    this->d_componentState.setValue(sofa::core::objectmodel::ComponentState::Loading);
 }
 
 template<class DataTypes>
 void AdaptiveBeamSlidingConstraint<DataTypes>::reset()
 {
-    internalInit();
+    this->d_componentState.setValue(sofa::core::objectmodel::ComponentState::Loading);
+}
+
+template<class DataTypes>
+bool AdaptiveBeamSlidingConstraint<DataTypes>::isReady()
+{
+    const auto* interpolation = m_interpolation.get();
+    if (!interpolation || !interpolation->isComponentStateValid() || interpolation->getNumBeams() == 0)
+        return false;
+
+    if (this->d_componentState.getValue() == sofa::core::objectmodel::ComponentState::Loading)
+    {
+        internalInit();
+        this->d_componentState.setValue(sofa::core::objectmodel::ComponentState::Valid);
+    }
+
+    return true;
 }
 
 template<class DataTypes>
@@ -92,13 +113,14 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::internalInit()
     m_displacements.clear();
     m_displacements.resize(m2Size);
 
-    WireBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
+    BaseBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
 
     for(unsigned int i=0; i<m2Size; i++)
     {
         Real r = -1;
-        Vec3 pt = x2[i].getCenter();
-        bool p = interpolation->getApproximateCurvAbs(pt, x1.ref(), r);
+        bool p = false;
+        if (!interpolation->isControlled()) // the abscissas of an instrument do not count from its first beam
+            p = interpolation->getApproximateCurvAbs(x2[i].getCenter(), x1.ref(), r);
 
         m_previousPositions[i] = r;
         m_projected[i] = p;
@@ -109,7 +131,7 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::internalInit()
 template<class DataTypes>
 bool AdaptiveBeamSlidingConstraint<DataTypes>::getCurvAbsOfProjection(const Vec3& x_input, const VecCoord& vecX, Real& xcurv_output, const Real& tolerance)
 {
-    WireBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
+    BaseBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
 
     // We have put all the code in a new class, because it uses a lot of custom functions and data
     ProjectionSearch<DataTypes> ps(interpolation, x_input, vecX, xcurv_output, tolerance);
@@ -125,6 +147,9 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::buildConstraintMatrix(const Const
 {
     SOFA_UNUSED(cParams);
 
+    if (!isReady())
+        return;
+
     m_violations.clear();
     m_nbConstraints = 0;
     m_cid = constraintId;
@@ -137,31 +162,32 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::buildConstraintMatrix(const Const
     ReadAccessor<Data<VecCoord> > x2free=mstate2->read(sofa::core::vec_id::read_access::freePosition) ;
 
     unsigned int m2 = x2free.size();
-    WireBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
+    BaseBeamInterpolation<DataTypes>* interpolation = m_interpolation.get();
     auto c1 = sofa::helper::getWriteOnlyAccessor(c1_d);
     auto c2 = sofa::helper::getWriteOnlyAccessor(c2_d);
     const VecCoord& x1= x1_d.getValue();
     const VecCoord& x2= x2_d.getValue();
 
+    const SReal projectionTolerance = d_projectionTolerance.getValue();
+    const bool oneWay = d_oneWay.getValue();
+    const auto& disabledDOFs = d_disabledDOFs.getValue();
 
     for(unsigned int i=0; i<m2 ; i++)
     {
-        if(!m_projected[i])
+        m_projected[i] = false;
+        if (std::find(disabledDOFs.begin(), disabledDOFs.end(), i) != disabledDOFs.end())
             continue;
 
         // Get new projection on the curve
         m_previousPositions[i] += (Real) m_displacements[i];
-        if(!this->getCurvAbsOfProjection(x2[i].getCenter(), x1, m_previousPositions[i], 1e-5))
-        {
-            m_projected[i] = false;
+        if(!this->getCurvAbsOfProjection(x2[i].getCenter(), x1, m_previousPositions[i], projectionTolerance))
             continue;
-        }
-
-        unsigned int node0, node1;
-        interpolation->getNodeIndices(beam, node0, node1);
+        m_projected[i] = true;
 
         // Position and frame on the curve
         interpolation->getBeamAtCurvAbs(m_previousPositions[i], beam, baryCoord);
+        unsigned int node0, node1;
+        interpolation->getNodeIndices(beam, node0, node1);
         interpolation->computeTransform(beam, node0, node1, Tnode0, Tnode1, x1free.ref());
         interpolation->InterpolateTransformUsingSpline(Tresult, baryCoord, Tnode0, Tnode1, interpolation->getLength(beam));
         Pos p = Tresult.getOrigin();
@@ -181,29 +207,19 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::buildConstraintMatrix(const Const
         SpatialVector sv0, sv1;
         Vec3 nullRot(0,0,0);
 
-        MatrixDerivRowIterator c1_it = c1.wref().writeLine(m_cid + m_nbConstraints);
-        MatrixDerivRowIterator c2_it = c2.wref().writeLine(m_cid + m_nbConstraints);
-        interpolation->MapForceOnNodeUsingSpline(beam, baryCoord, Pos(0,0,0), x1, dir1, sv0, sv1);
-        c1_it.addCol(node0, Vec6(sv0.getForce(), sv0.getTorque()));
-        c1_it.addCol(node1, Vec6(sv1.getForce(), sv1.getTorque()));
-        c2_it.addCol(i, Deriv(-dir1, nullRot));
-        m_nbConstraints++;
-
-        c1_it = c1.wref().writeLine(m_cid + m_nbConstraints);
-        c2_it = c2.wref().writeLine(m_cid + m_nbConstraints);
-        interpolation->MapForceOnNodeUsingSpline(beam, baryCoord, Pos(0,0,0), x1, dir2, sv0, sv1);
-        c1_it.addCol(node0, Vec6(sv0.getForce(), sv0.getTorque()));
-        c1_it.addCol(node1, Vec6(sv1.getForce(), sv1.getTorque()));
-        c2_it.addCol(i, Deriv(-dir2, nullRot));
-        m_nbConstraints++;
-
-        c1_it = c1.wref().writeLine(m_cid + m_nbConstraints);
-        c2_it = c2.wref().writeLine(m_cid + m_nbConstraints);
-        interpolation->MapForceOnNodeUsingSpline(beam, baryCoord, Pos(0,0,0), x1, dir0, sv0, sv1);
-        c1_it.addCol(node0, Vec6(sv0.getForce(), sv0.getTorque()));
-        c1_it.addCol(node1, Vec6(sv1.getForce(), sv1.getTorque()));
-        c2_it.addCol(i, Deriv(-dir0, nullRot));
-        m_nbConstraints++;
+        for (const Pos& dir : {dir1, dir2, dir0})
+        {
+            if (!oneWay)
+            {
+                MatrixDerivRowIterator c1_it = c1.wref().writeLine(m_cid + m_nbConstraints);
+                interpolation->MapForceOnNodeUsingSpline(beam, baryCoord, Pos(0,0,0), x1, dir, sv0, sv1);
+                c1_it.addCol(node0, Vec6(sv0.getForce(), sv0.getTorque()));
+                c1_it.addCol(node1, Vec6(sv1.getForce(), sv1.getTorque()));
+            }
+            MatrixDerivRowIterator c2_it = c2.wref().writeLine(m_cid + m_nbConstraints);
+            c2_it.addCol(i, Deriv(-dir, nullRot));
+            m_nbConstraints++;
+        }
     }
 
     constraintId += m_nbConstraints;
@@ -222,6 +238,9 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::getConstraintViolation(const Cons
     SOFA_UNUSED(v1);
     SOFA_UNUSED(v2);
 
+    if (!isReady())
+        return;
+
     unsigned int nb = m_violations.size();
     for(unsigned int i=0; i<nb; i++)
         v->set(m_cid+i, m_violations[i]);
@@ -234,6 +253,9 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::getConstraintResolution(const Con
                                                                 unsigned int& offset)
 {
     SOFA_UNUSED(cParams);
+
+    if (!isReady())
+        return;
 
     unsigned int nb = mstate2->getSize();
     for(unsigned int i=0; i<nb; i++)
@@ -249,7 +271,7 @@ void AdaptiveBeamSlidingConstraint<DataTypes>::getConstraintResolution(const Con
 template<class DataTypes>
 void AdaptiveBeamSlidingConstraint<DataTypes>::draw(const VisualParams* vparams)
 {
-    if (!vparams->displayFlags().getShowInteractionForceFields()) return;
+    if (!vparams->displayFlags().getShowInteractionForceFields() || !isReady()) return;
     
     vparams->drawTool()->saveLastState();
 
