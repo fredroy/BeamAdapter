@@ -174,6 +174,49 @@ struct BeamInterpolationTest : public  sofa::testing::BaseSimulationTest,
         EXPECT_NEAR(beamInterpolation->getRestTotalLength(), nodes.back(), 1e-10);
     }
 
+    /// Beams of length 1, 2 and 3: a point is found from its abscissa, and the other way round
+    void checkBeamAtCurvAbs()
+    {
+        const Node::SPtr root = createThreeBeams();
+
+        BeamInterpolation<Rigid3dTypes>* beamInterpolation = nullptr;
+        root->getTreeObject(beamInterpolation);
+        ASSERT_NE(beamInterpolation, nullptr);
+
+        struct Point { SReal abscissa; sofa::Index beam; SReal baryCoord; };
+        for (const auto& [abscissa, beam, baryCoord] : std::vector<Point>{ {0, 0, 0}, {0.5, 0, 0.5}, {1, 1, 0}, {2, 1, 0.5}, {4.5, 2, 0.5}, {6, 2, 1} })
+        {
+            unsigned int foundBeam = sofa::InvalidID;
+            SReal foundBaryCoord = -1, foundAbscissa = -1;
+            beamInterpolation->getBeamAtCurvAbs(abscissa, foundBeam, foundBaryCoord);
+            EXPECT_EQ(foundBeam, beam) << "abscissa " << abscissa;
+            EXPECT_NEAR(foundBaryCoord, baryCoord, 1e-10) << "abscissa " << abscissa;
+
+            beamInterpolation->getCurvAbsAtBeam(beam, baryCoord, foundAbscissa);
+            EXPECT_NEAR(foundAbscissa, abscissa, 1e-10) << "beam " << beam << " at " << baryCoord;
+        }
+    }
+
+    /// The abscissa of a point in space is the one of its projection on the beams
+    void checkApproximateCurvAbs()
+    {
+        const Node::SPtr root = createThreeBeams();
+
+        BeamInterpolation<Rigid3dTypes>* beamInterpolation = nullptr;
+        root->getTreeObject(beamInterpolation);
+        ASSERT_NE(beamInterpolation, nullptr);
+        const auto positions = beamInterpolation->getMState()->readPositions();
+
+        struct Point { type::Vec3 position; SReal abscissa; bool isProjected; };
+        for (const auto& [position, abscissa, isProjected] : std::vector<Point>{
+            {{0.5, 0.2, 0}, 0.5, true}, {{2, -0.3, 0.1}, 2, true}, {{4.5, 0, 1}, 4.5, true}, {{-1, 0, 0}, 0, false}, {{7, 0, 0}, 6, false} })
+        {
+            SReal foundAbscissa = -1;
+            EXPECT_EQ(beamInterpolation->getApproximateCurvAbs(position, positions.ref(), foundAbscissa), isProjected) << position;
+            EXPECT_NEAR(foundAbscissa, abscissa, 1e-10) << position;
+        }
+    }
+
     void simpleScene(const std::vector<std::string>& lines)
     {
         assert(lines.size()==3);
@@ -269,6 +312,14 @@ TEST_F(BeamInterpolationTest, checkCurvAbsFromGivenLengths) {
     const Node::SPtr root = this->createThreeBeams("edgeList='0 1 2' lengthList='1 2 3' "
         "DOF0TransformNode0='" + identity + "' DOF1TransformNode1='" + identity + "'");
     this->checkCurvAbs(root);
+}
+
+TEST_F(BeamInterpolationTest, checkBeamAtCurvAbs) {
+    this->checkBeamAtCurvAbs();
+}
+
+TEST_F(BeamInterpolationTest, checkApproximateCurvAbs) {
+    this->checkApproximateCurvAbs();
 }
 
 INSTANTIATE_TEST_SUITE_P(checkMinimalScene,

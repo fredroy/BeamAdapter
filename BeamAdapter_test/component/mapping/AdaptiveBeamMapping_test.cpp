@@ -62,17 +62,23 @@ public:
         sofa::simulation::node::initRoot(m_root.get());
     }
 
-    /// The mapping spreads its points over the beams of a mesh: three beams of length 1, 2 and 3
+    /// Three beams of length 1, 2 and 3 from a mesh, and the points mapped on them
+    static std::string threeBeamsScene(const std::string& points, const std::string& mappingAttributes);
+
+    /// The mapping spreads its points over the beams
     void testPointsPerBeam();
+
+    /// The points are given by their abscissa along the beams, then their offset across them
+    void testPointsFromAbscissa();
 
 private:
     sofa::simulation::Node::SPtr m_root = nullptr;
 };
 
 
-void AdaptiveBeamMapping_test::testPointsPerBeam()
+std::string AdaptiveBeamMapping_test::threeBeamsScene(const std::string& points, const std::string& mappingAttributes)
 {
-    const std::string scene =
+    return
         "<?xml version='1.0'?>"
         "<Node name='Root' gravity='0 0 0' dt='0.01'>                                                                   "
         "   <MeshTopology name='mesh' edges='0 1  1 2  2 3'/>                                                           "
@@ -80,13 +86,17 @@ void AdaptiveBeamMapping_test::testPointsPerBeam()
         "                                                                3 0 0 0 0 0 1  6 0 0 0 0 0 1'/>                "
         "   <BeamInterpolation name='interpolation' radius='0.1'/>                                                      "
         "   <Node name='Mapped'>                                                                                        "
-        "       <MechanicalObject name='points' template='Vec3d' position='0 0 0'/>                                     "
+        "       <MechanicalObject name='points' template='Vec3d' position='" + points + "'/>                            "
         "       <AdaptiveBeamMapping name='mapping' interpolation='@../interpolation' input='@../frames' output='@points'"
-        "           nbPointsPerBeam='2'/>                                                                               "
+        "           " + mappingAttributes + "/>                                                                         "
         "   </Node>                                                                                                     "
         "</Node>                                                                                                        ";
+}
 
-    loadScene(scene);
+
+void AdaptiveBeamMapping_test::testPointsPerBeam()
+{
+    loadScene(threeBeamsScene("0 0 0", "nbPointsPerBeam='2'"));
 
     const Mapping* mapping = m_root->get<Mapping>(BaseContext::SearchDown);
     ASSERT_NE(mapping, nullptr);
@@ -109,9 +119,31 @@ void AdaptiveBeamMapping_test::testPointsPerBeam()
 }
 
 
+void AdaptiveBeamMapping_test::testPointsFromAbscissa()
+{
+    loadScene(threeBeamsScene("0.5 0 0  1.5 0.1 0  2.5 0 0.2  4 -0.1 0  5.5 0 0", ""));
+
+    const MechanicalObject* points = m_root->get<MechanicalObject>(BaseContext::SearchDown);
+    ASSERT_NE(points, nullptr);
+
+    // the beams are straight along x: the points stay where they are
+    const std::vector<sofa::type::Vec3> expected { {0.5, 0, 0}, {1.5, 0.1, 0}, {2.5, 0, 0.2}, {4, -0.1, 0}, {5.5, 0, 0} };
+    const auto positions = points->readPositions();
+    ASSERT_EQ(positions.size(), expected.size());
+
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        EXPECT_LT((positions[i] - expected[i]).norm(), 1e-10) << "point " << i << ": " << positions[i];
+}
+
+
 TEST_F(AdaptiveBeamMapping_test, testPointsPerBeam)
 {
     testPointsPerBeam();
+}
+
+TEST_F(AdaptiveBeamMapping_test, testPointsFromAbscissa)
+{
+    testPointsFromAbscissa();
 }
 
 } // namespace beamadapter_test
